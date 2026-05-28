@@ -177,6 +177,11 @@ static int eie_cpcm_open(struct snd_pcm_substream *substream)
 	err = eie_prepare_hw(substream);
 	if (err < 0)
 		return err;
+	/* Capture is decoded as 4x 32-bit LE (BYTES_PER_FRAME_CAP = 16); advertise
+	 * S32_LE so ALSA sizes the buffer at 16 B/frame and cap_urb_complete's writes
+	 * stay in bounds. The shared S24_3LE/12 B sizing overruns the buffer -> panic.
+	 */
+	substream->runtime->hw.formats = SNDRV_PCM_FMTBIT_S32_LE;
 	eie->cap_substream = substream;
 	return 0;
 }
@@ -288,6 +293,27 @@ static int submit_init_sync_urbs(struct eie *eie)
 	return 0;
 }
 
+/* Submit the capture (bulk-in) URBs. Called from the capture trigger (atomic
+ * context) once the sync/playback streams are already flowing, so the device
+ * is clocked and the capture endpoint is live.
+ */
+static int submit_init_cap_urbs(struct eie *eie)
+{
+	int err;
+	int i;
+
+	for (i = 0; i < CAP_URB_CNT; i++) {
+		err = usb_submit_urb(eie->cap_urbs[i], GFP_ATOMIC);
+		if (err < 0) {
+			dev_err(&eie->udev->dev, "Cannot submit cap urb %d: %d %s",
+				i, err, usb_error_string(err));
+			return err;
+		}
+	}
+
+	return 0;
+}
+
 struct magic_seq {
 	__u8 type;
 	__u8 request;
@@ -394,8 +420,14 @@ static int eie_ppcm_prepare(struct snd_pcm_substream *substream)
 	int err = 0;
 	struct eie *eie = substream->private_data;
 
+	/* Serialize the reset/stream-start decision. In full duplex the playback
+	 * and capture prepares can run concurrently; without this the second one
+	 * re-runs reset_eie and re-submits already-active URBs (-EBUSY).
+	 */
+	mutex_lock(&devices_mutex);
 	if (substream->runtime->rate != eie->rate)
 		err = reset_eie(eie, substream->runtime->rate);
+	mutex_unlock(&devices_mutex);
 
 	eie->played_frames = 0;
 	eie->play_buf_pos = 0;
@@ -409,8 +441,11 @@ static int eie_cpcm_prepare(struct snd_pcm_substream *substream)
 	int err = 0;
 	struct eie *eie = substream->private_data;
 
+	/* See eie_ppcm_prepare: serialize so a concurrent open doesn't double-reset. */
+	mutex_lock(&devices_mutex);
 	if (substream->runtime->rate != eie->rate)
 		err = reset_eie(eie, substream->runtime->rate);
+	mutex_unlock(&devices_mutex);
 
 	eie->cap_frames = 0;
 	eie->cap_buf_pos = 0;
@@ -561,10 +596,16 @@ static int eie_cpcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	struct eie *eie = substream->private_data;
 
 	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_START: {
+		int err;
+
 		dev_dbg(&eie->udev->dev, "cap: SNDRV_PCM_TRIGGER_START");
 		set_bit(CAPTURE_RUNNING, &eie->states);
-		return 0;
+		err = submit_init_cap_urbs(eie);
+		if (err < 0)
+			clear_bit(CAPTURE_RUNNING, &eie->states);
+		return err;
+	}
 	case SNDRV_PCM_TRIGGER_STOP:
 		dev_dbg(&eie->udev->dev, "cap: SNDRV_PCM_TRIGGER_STOP");
 		clear_bit(CAPTURE_RUNNING, &eie->states);
@@ -887,10 +928,15 @@ static void cap_urb_complete(struct urb *urb)
 				ch3 |= ((buf[64*i + j +  0] >> 1) & 1) << (23-j);
 				ch4 |= ((buf[64*i + j + 32] >> 1) & 1) << (23-j);
 			}
-			out[0] = __cpu_to_le32(ch1);
-			out[1] = __cpu_to_le32(ch2);
-			out[2] = __cpu_to_le32(ch3);
-			out[3] = __cpu_to_le32(ch4);
+			/* ch* hold a 24-bit two's-complement sample in bits 0-23.
+			 * Shift to bits 8-31 so it's a properly sign-aligned S32_LE
+			 * sample; otherwise S32->S16 downconversion keeps only the top
+			 * 8 bits and the result is noise.
+			 */
+			out[0] = __cpu_to_le32(ch1 << 8);
+			out[1] = __cpu_to_le32(ch2 << 8);
+			out[2] = __cpu_to_le32(ch3 << 8);
+			out[3] = __cpu_to_le32(ch4 << 8);
 		}
 
 		eie->cap_frames += frames_rcvd;
@@ -901,9 +947,14 @@ static void cap_urb_complete(struct urb *urb)
 		}
 	}
 
-	err = usb_submit_urb(urb, GFP_ATOMIC);
-	if (err < 0)
-		abort_playback(eie);
+	/* Only keep the capture stream alive while capturing; on stop the URBs
+	 * complete without resubmission and drain.
+	 */
+	if (test_bit(CAPTURE_RUNNING, &eie->states)) {
+		err = usb_submit_urb(urb, GFP_ATOMIC);
+		if (err < 0)
+			abort_playback(eie);
+	}
 }
 
 static void min_urb_complete(struct urb *urb)
@@ -1132,6 +1183,11 @@ static int init_cap_urbs(struct eie *eie,
 		usb_fill_bulk_urb(urb, eie->udev,
 			usb_rcvbulkpipe(eie->udev, eie->cap_endpoint_addr), buf,
 			usb_endpoint_maxp(endpoint), cap_urb_complete, eie);
+		/* buffer is usb_alloc_coherent (already DMA-mapped); tell the USB
+		 * core not to remap it - modern kernels reject DMA-mapping the
+		 * vmalloc-range buffer and fail the submit with -EAGAIN.
+		 */
+		urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
 
 		eie->cap_urbs[j] = urb;
 	}
